@@ -13,11 +13,13 @@ BROKEN_PAGE_TEXT = ["Something went wrong", "Permission required", "Unexpected A
 
 
 class UiRun:
-    def __init__(self, base, email, member, teammate, organizer_email, organizer_password, headed):
+    def __init__(self, base, email, member, teammate, organizer_email, organizer_password, headed, participant_password=None, teammate_email=None):
         self.base = base.rstrip("/")
         self.email = email
         self.member = member
         self.teammate = teammate
+        self.teammate_email = teammate_email
+        self.participant_password = participant_password
         self.organizer_email = organizer_email
         self.organizer_password = organizer_password
         self.headed = headed
@@ -55,25 +57,31 @@ class UiRun:
             if await page.get_by_text(text).count():
                 raise AssertionError(f"page shows '{text}' at {page.url}")
 
+    async def login_participant(self, page: Page, email: str):
+        await page.goto(f"{self.base}/login")
+        await page.get_by_test_id("button-auth-role-participant").click()
+        await page.get_by_test_id("input-auth-email").fill(email)
+        await page.get_by_test_id("input-auth-password").fill(self.participant_password or "")
+        await page.get_by_test_id("button-submit-login").click()
+        await page.wait_for_url("**/participant/dashboard")
+        await page.goto(f"{self.base}/participant/ai-helper")
+
     async def participant(self, browser):
         context = await browser.new_context(viewport={"width": 1366, "height": 860})
         page = await context.new_page()
         self.watch(page, "participant")
 
         async def not_on_list():
-            lookup_path = "/api/v1/roster/lookup"
-            self.expected_errors.add((lookup_path, 404))
-            await page.goto(f"{self.base}/join")
-            await page.get_by_test_id("input-roster-email").fill(f"nobody-{self.stamp}@example.com")
-            await page.get_by_test_id("button-roster-find").click()
-            await expect(page.get_by_test_id("text-roster-error")).to_contain_text("help desk")
+            self.expected_errors.add(("/api/v1/auth/login", 401))
+            self.expected_errors.add(("/organizer/api/v1/auth/login", 401))
+            await page.goto(f"{self.base}/login")
+            await page.get_by_test_id("input-auth-email").fill(f"nobody-{self.stamp}@example.com")
+            await page.get_by_test_id("input-auth-password").fill("WrongPass123!")
+            await page.get_by_test_id("button-submit-login").click()
+            await expect(page.get_by_role("alert")).to_be_visible()
 
         async def enter():
-            await page.get_by_test_id("input-roster-email").fill(self.email)
-            await page.get_by_test_id("button-roster-find").click()
-            await expect(page.get_by_text("Who are you?")).to_be_visible()
-            await page.get_by_role("button", name=self.member).first.click()
-            await page.wait_for_url("**/participant/ai-helper")
+            await self.login_participant(page, self.email)
             await expect(page.get_by_test_id("text-sidebar-user")).to_have_text(self.member)
 
         async def every_page():
@@ -189,8 +197,8 @@ class UiRun:
             await page.wait_for_url("**/login")
 
         for name, action in [
-            ("join: email not on list shows help desk", not_on_list),
-            ("join: lead email -> pick name -> AI Helper", enter),
+            ("login: unknown email shows an error", not_on_list),
+            ("login: email + password -> AI Helper", enter),
             ("nav: every participant page loads", every_page),
             ("profile: save and persists after reload", save_profile),
             ("project: save incl. problem statement, persists", save_project),
@@ -209,18 +217,15 @@ class UiRun:
         await context.close()
 
     async def teammate_view(self, browser):
-        if not self.teammate:
+        if not self.teammate or not self.teammate_email:
+            print("SKIP teammate: --teammate-email not set")
             return
         context = await browser.new_context(viewport={"width": 1366, "height": 860})
         page = await context.new_page()
         self.watch(page, "teammate")
 
         async def enter():
-            await page.goto(f"{self.base}/join")
-            await page.get_by_test_id("input-roster-email").fill(self.email)
-            await page.get_by_test_id("button-roster-find").click()
-            await page.get_by_role("button", name=self.teammate).first.click()
-            await page.wait_for_url("**/participant/ai-helper")
+            await self.login_participant(page, self.teammate_email)
 
         async def shared_team_thread():
             await page.get_by_role("tab", name="Team").click()
@@ -242,11 +247,7 @@ class UiRun:
             sender_context = await browser.new_context(viewport={"width": 1366, "height": 860})
             sender = await sender_context.new_page()
             self.watch(sender, "sender")
-            await sender.goto(f"{self.base}/join")
-            await sender.get_by_test_id("input-roster-email").fill(self.email)
-            await sender.get_by_test_id("button-roster-find").click()
-            await sender.get_by_role("button", name=self.member).first.click()
-            await sender.wait_for_url("**/participant/ai-helper")
+            await self.login_participant(sender, self.email)
             await page.get_by_test_id("link-nav-ai-helper").click()
             for viewer in (sender, page):
                 await viewer.get_by_role("tab", name="Team").click()
@@ -381,8 +382,9 @@ if __name__ == "__main__":
     parser.add_argument("--email", required=True)
     parser.add_argument("--member", required=True)
     parser.add_argument("--teammate")
+    parser.add_argument("--teammate-email")
     parser.add_argument("--organizer-email", default="organizer@ideathon2026.in")
     parser.add_argument("--headed", action="store_true")
     args = parser.parse_args()
-    run = UiRun(args.base, args.email, args.member, args.teammate, args.organizer_email, os.environ.get("ORGANIZER_PASSWORD"), args.headed)
+    run = UiRun(args.base, args.email, args.member, args.teammate, args.organizer_email, os.environ.get("ORGANIZER_PASSWORD"), args.headed, participant_password=os.environ.get("PARTICIPANT_PASSWORD"), teammate_email=args.teammate_email)
     sys.exit(asyncio.run(run.run()))
